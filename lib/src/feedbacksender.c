@@ -7,13 +7,21 @@
 
 #define FEEDBACK_STATE_TIMEOUT_MIN_MS 8 // minimum time to wait between sending 2 packets
 #define FEEDBACK_STATE_TIMEOUT_MAX_MS 200 // maximum time to wait between sending 2 packets
+// Feedback history rides on unacknowledged UDP. The redundancy the format already provides — the
+// four previous events repeated in every packet — only repairs a loss when more input follows it,
+// so the last transition before the player goes still has nothing behind it and a button-up
+// dropped there sticks until the next press. Repeating that one packet a couple of times covers
+// it: the sequence number is unchanged, so a copy the console already holds counts as no new
+// events, while a copy of one it never received carries the transition that went missing.
+#define FEEDBACK_HISTORY_RETRY_INTERVAL_MS 50
+#define FEEDBACK_HISTORY_RETRY_COUNT 2
 
 #define FEEDBACK_HISTORY_BUFFER_SIZE 0x10
 #define FEEDBACK_HISTORY_RESEND_EVENT_COUNT 0x4
 
 static void *feedback_sender_thread_func(void *user);
 static void feedback_sender_send_state(ChiakiFeedbackSender *feedback_sender, const ChiakiControllerState *state);
-static void feedback_sender_send_history_packet(ChiakiFeedbackSender *feedback_sender, const uint8_t *buf, size_t buf_size);
+static ChiakiErrorCode feedback_sender_send_history_packet(ChiakiFeedbackSender *feedback_sender, ChiakiSeqNum16 seq_num, const uint8_t *buf, size_t buf_size);
 static void feedback_sender_flush_history_locked(ChiakiFeedbackSender *feedback_sender);
 static void feedback_sender_record_history(ChiakiFeedbackSender *feedback_sender, const ChiakiControllerState *state_prev, const ChiakiControllerState *state_now);
 
@@ -144,11 +152,11 @@ static void feedback_sender_send_state(ChiakiFeedbackSender *feedback_sender, co
 		CHIAKI_LOGE(feedback_sender->log, "FeedbackSender failed to send Feedback State");
 }
 
-static void feedback_sender_send_history_packet(ChiakiFeedbackSender *feedback_sender, const uint8_t *buf, size_t buf_size)
+static ChiakiErrorCode feedback_sender_send_history_packet(ChiakiFeedbackSender *feedback_sender, ChiakiSeqNum16 seq_num, const uint8_t *buf, size_t buf_size)
 {
 	//CHIAKI_LOGD(feedback_sender->log, "Feedback History:");
 	//chiaki_log_hexdump(feedback_sender->log, CHIAKI_LOG_DEBUG, buf, buf_size);
-	chiaki_takion_send_feedback_history(feedback_sender->takion, feedback_sender->history_seq_num++, (uint8_t *)buf, buf_size);
+	return chiaki_takion_send_feedback_history(feedback_sender->takion, seq_num, (uint8_t *)buf, buf_size);
 }
 
 static void feedback_sender_flush_history_locked(ChiakiFeedbackSender *feedback_sender)
@@ -202,6 +210,12 @@ static void feedback_sender_record_history(ChiakiFeedbackSender *feedback_sender
 					state_prev->touches[i].x, state_prev->touches[i].y);
 			chiaki_feedback_history_buffer_push(&feedback_sender->history_buf, &event);
 			feedback_sender->history_dirty = true;
+			// One packet per event. The console reads a history payload newest-event-first and
+			// takes the sequence number as how many of those events are new to it, so batching
+			// several transitions behind a single sequence makes it apply only the newest one and
+			// leave the rest latched. Upstream chiaki fixed exactly this in 778e056, "Send one
+			// Feedback History Packet per Event" — issue #41, a d-pad stuck while L1+R1 are held.
+			feedback_sender_flush_history_locked(feedback_sender);
 		}
 		else if(state_now->touches[i].id >= 0
 				&& (state_prev->touches[i].id != state_now->touches[i].id
@@ -213,6 +227,7 @@ static void feedback_sender_record_history(ChiakiFeedbackSender *feedback_sender
 					state_now->touches[i].x, state_now->touches[i].y);
 			chiaki_feedback_history_buffer_push(&feedback_sender->history_buf, &event);
 			feedback_sender->history_dirty = true;
+			feedback_sender_flush_history_locked(feedback_sender);
 		}
 	}
 
@@ -234,6 +249,7 @@ static void feedback_sender_record_history(ChiakiFeedbackSender *feedback_sender
 			}
 			chiaki_feedback_history_buffer_push(&feedback_sender->history_buf, &event);
 			feedback_sender->history_dirty = true;
+			feedback_sender_flush_history_locked(feedback_sender);
 		}
 	}
 
@@ -245,6 +261,7 @@ static void feedback_sender_record_history(ChiakiFeedbackSender *feedback_sender
 		{
 			chiaki_feedback_history_buffer_push(&feedback_sender->history_buf, &event);
 			feedback_sender->history_dirty = true;
+			feedback_sender_flush_history_locked(feedback_sender);
 		}
 		else
 			CHIAKI_LOGE(feedback_sender->log, "Feedback Sender failed to format button history event for L2");
@@ -258,6 +275,7 @@ static void feedback_sender_record_history(ChiakiFeedbackSender *feedback_sender
 		{
 			chiaki_feedback_history_buffer_push(&feedback_sender->history_buf, &event);
 			feedback_sender->history_dirty = true;
+			feedback_sender_flush_history_locked(feedback_sender);
 		}
 		else
 			CHIAKI_LOGE(feedback_sender->log, "Feedback Sender failed to format button history event for R2");
@@ -281,6 +299,12 @@ static void *feedback_sender_thread_func(void *user)
 		return NULL;
 
 	uint64_t last_feedback_state_ms = chiaki_time_now_monotonic_ms();
+	uint64_t last_feedback_history_ms = last_feedback_state_ms;
+	uint8_t latest_history_buf[CHIAKI_FEEDBACK_HISTORY_PACKET_BUF_SIZE];
+	size_t latest_history_buf_size = 0;
+	ChiakiSeqNum16 latest_history_seq_num = 0;
+	// Repeats still owed for the packet above, counted down so an idle session goes quiet.
+	unsigned int latest_history_retries = 0;
 	while(true)
 	{
 		if(feedback_sender->history_packet_len == 0)
@@ -289,6 +313,14 @@ static void *feedback_sender_thread_func(void *user)
 			uint64_t next_timeout = FEEDBACK_STATE_TIMEOUT_MAX_MS;
 			if(now_ms - last_feedback_state_ms < FEEDBACK_STATE_TIMEOUT_MAX_MS)
 				next_timeout = FEEDBACK_STATE_TIMEOUT_MAX_MS - (now_ms - last_feedback_state_ms);
+			if(latest_history_retries > 0)
+			{
+				uint64_t history_timeout = 0;
+				if(now_ms - last_feedback_history_ms < FEEDBACK_HISTORY_RETRY_INTERVAL_MS)
+					history_timeout = FEEDBACK_HISTORY_RETRY_INTERVAL_MS - (now_ms - last_feedback_history_ms);
+				if(history_timeout < next_timeout)
+					next_timeout = history_timeout;
+			}
 
 			err = chiaki_cond_timedwait_pred(&feedback_sender->state_cond, &feedback_sender->state_mutex, next_timeout, state_cond_check, feedback_sender);
 			if(err != CHIAKI_ERR_SUCCESS && err != CHIAKI_ERR_TIMEOUT)
@@ -308,6 +340,7 @@ static void *feedback_sender_thread_func(void *user)
 		bool send_feedback_history = false;
 		uint8_t history_buf[CHIAKI_FEEDBACK_HISTORY_PACKET_BUF_SIZE];
 		size_t history_buf_size = 0;
+		ChiakiSeqNum16 history_seq_num = 0;
 
 		if(feedback_sender->controller_state_changed)
 		{
@@ -328,6 +361,23 @@ static void *feedback_sender_thread_func(void *user)
 			feedback_sender->history_packet_begin = (feedback_sender->history_packet_begin + 1)
 				% CHIAKI_FEEDBACK_HISTORY_PACKET_QUEUE_SIZE;
 			feedback_sender->history_packet_len--;
+			history_seq_num = feedback_sender->history_seq_num++;
+			// Kept verbatim, sequence number included, so the packet can be repeated below.
+			memcpy(latest_history_buf, history_buf, history_buf_size);
+			latest_history_buf_size = history_buf_size;
+			latest_history_seq_num = history_seq_num;
+			latest_history_retries = FEEDBACK_HISTORY_RETRY_COUNT;
+			send_feedback_history = true;
+		}
+		else if(latest_history_retries > 0
+				&& now_ms - last_feedback_history_ms >= FEEDBACK_HISTORY_RETRY_INTERVAL_MS)
+		{
+			// Only reachable once the queue has drained, so a burst of input is never duplicated:
+			// the repeats cost two extra packets per burst rather than two per event.
+			memcpy(history_buf, latest_history_buf, latest_history_buf_size);
+			history_buf_size = latest_history_buf_size;
+			history_seq_num = latest_history_seq_num;
+			latest_history_retries--;
 			send_feedback_history = true;
 		}
 		chiaki_mutex_unlock(&feedback_sender->state_mutex);
@@ -336,7 +386,12 @@ static void *feedback_sender_thread_func(void *user)
 			feedback_sender_send_state(feedback_sender, &state_now);
 
 		if(send_feedback_history)
-			feedback_sender_send_history_packet(feedback_sender, history_buf, history_buf_size);
+		{
+			ChiakiErrorCode history_err = feedback_sender_send_history_packet(feedback_sender, history_seq_num, history_buf, history_buf_size);
+			if(history_err != CHIAKI_ERR_SUCCESS)
+				CHIAKI_LOGE(feedback_sender->log, "Feedback Sender failed to send Feedback History: %s", chiaki_error_string(history_err));
+			last_feedback_history_ms = chiaki_time_now_monotonic_ms();
+		}
 
 		err = chiaki_mutex_lock(&feedback_sender->state_mutex);
 		if(err != CHIAKI_ERR_SUCCESS)
